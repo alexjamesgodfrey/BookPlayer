@@ -12,7 +12,8 @@ on:
 jobs:
   build:
     # https://github.com/actions/runner-images/tree/main/images/macos
-    runs-on: xcode-27
+    # upstream uses a private 'xcode-27' runner; forks get GitHub's hosted macOS image
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +22,11 @@ jobs:
 
       - name: Select Xcode 27.1
         run: |
-          ls -1 /Applications | grep -E '^Xcode_27' || true
-          sudo xcode-select -s "/Applications/Xcode_27.1.app"
+          ls -1 /Applications | grep -E '^Xcode' || true
+          XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$XC" ] || { echo "No Xcode 27 on this runner image"; exit 1; }
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun simctl list runtimes
 
@@ -35,7 +39,6 @@ jobs:
       - name: Reset Simulator
         run: |
           set -x
-          export DEVELOPER_DIR="/Applications/Xcode_27.1.app"
           xcrun simctl shutdown all || true
           xcrun simctl erase all || true
           launchctl kickstart -k gui/$UID/com.apple.CoreSimulator.CoreSimulatorService || true
