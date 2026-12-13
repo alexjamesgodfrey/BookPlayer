@@ -246,8 +246,9 @@ public struct AudiobookShelfStreamLookup: ExternalStreamLooking, BPLogger {
   }
 
   /// `operation`'s result, or nil when it takes longer than `seconds`. A request's own timeout
-  /// only bounds the gaps between packets, not the whole answer.
-  private static func withTimeout<T: Sendable>(
+  /// only bounds the gaps between packets, not the whole answer. Also bounds the progress read
+  /// (`AudiobookShelfProgressReader`).
+  static func withTimeout<T: Sendable>(
     _ seconds: TimeInterval,
     operation: @escaping @Sendable () async throws -> T
   ) async throws -> T? {

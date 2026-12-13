@@ -70,6 +70,13 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     AppDelegate.shared?.lastSceneToResignActive = self
   }
 
+  /// Fork: a paused book streamed from AudiobookShelf moves to a newer spot its server heard of while the
+  /// app was away (`PlayerManager.checkMediaServerProgress`). Nil on a cold launch, where the book's first
+  /// load checks instead
+  func sceneWillEnterForeground(_ scene: UIScene) {
+    AppServices.shared.coreServices?.playerManager.checkMediaServerProgress()
+  }
+
   func sceneDidBecomeActive(_ scene: UIScene) {
     guard
       let mainCoordinator

@@ -637,6 +637,12 @@ extension AccountServiceProtocol {
   /// - `hasEverSubscribed()` — a subscription that expired without being refunded, which no
   ///   entitlement reports any more.
   public func hasStreamingEnabled() -> Bool {
+    /// Fork (FORK.md): a build signed with another team can't sign in to the BookPlayer account or buy
+    /// its subscription, and a stream only reaches the user's own server. Off unless the build sets it
+    if Bundle.main.object(forInfoDictionaryKey: "BP_FORK_STREAMING_WITHOUT_ACCOUNT") as? String == "YES" {
+      return true
+    }
+
     return AccountService.resolveStreamingAccess(
       isSignedIn: getAccountId() != nil,
       hasPlusAccess: hasPlusAccess(),

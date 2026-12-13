@@ -78,7 +78,8 @@ final class PlayerManagerCharacterizationTests: XCTestCase {
   private func makeManager(
     makeItem: @escaping (AVURLAsset) -> ControlledPlayerItem = { ControlledPlayerItem(asset: $0) },
     streamLookup: ExternalStreamLooking = AudiobookShelfStreamLookup(),
-    syncService: SyncServiceProtocolMock? = nil
+    syncService: SyncServiceProtocolMock? = nil,
+    progressReader: ExternalProgressReading = ProgressReadbackStub()
   ) -> PlayerManager {
     let inactiveSync = SyncServiceProtocolMock()
     inactiveSync.isActive = false
@@ -97,6 +98,7 @@ final class PlayerManagerCharacterizationTests: XCTestCase {
       hasStreamingEnabled: { true },
       presentFailure: { [unowned self] in self.failures.append($0) },
       streamLookup: streamLookup,
+      progressReader: progressReader,
       engine: AVPlayerEngine(
         makePlayer: { [unowned self] in
           let player = ControlledPlayer()
@@ -1129,6 +1131,131 @@ final class PlayerManagerCharacterizationTests: XCTestCase {
     XCTAssertTrue(playStamps.isEmpty)
   }
 
+  // MARK: - Fork: AudiobookShelf progress read back
+
+  /// `lookedUpBook`'s server, which lists its file and answers its progress with `progress`
+  private func makeABSManager(
+    progress: ProgressReadbackStub,
+    syncService: SyncServiceProtocolMock? = nil
+  ) -> PlayerManager {
+    makeManager(
+      streamLookup: LookupStub(answer: .answered([lookedUpFile])),
+      syncService: syncService,
+      progressReader: progress
+    )
+  }
+
+  /// What the server says, `secondsAgo` before now
+  private func absProgress(at time: TimeInterval, secondsAgo: TimeInterval) -> ExternalProgress {
+    ExternalProgress(currentTime: time, lastUpdate: Date().addingTimeInterval(-secondsAgo), isFinished: false)
+  }
+
+  /// Read on another device (or an e-reader, through the server) since this one played: a play the user
+  /// starts begins at the server's spot, keeping the skip bookmark a seek does at this device's spot
+  func testAUserPlayOfAnAudiobookShelfBookStartsAtItsServersNewerSpot() async throws {
+    let progress = ProgressReadbackStub(answer: absProgress(at: 80, secondsAgo: 60))
+    sut = makeABSManager(progress: progress)
+    let book = lookedUpBook(currentTime: 10)
+    book.lastPlayDate = Date().addingTimeInterval(-3_600)
+
+    try await loadAndPlay(book)
+
+    XCTAssertEqual(progress.itemIds, ["li_1"])
+    XCTAssertEqual(progress.timeouts, [ExternalProgressReadback.playTimeout])
+    XCTAssertEqual(player.seekTargets.last, 80)
+    XCTAssertEqual(sut.currentItem?.currentTime, 80)
+    XCTAssertEqual(
+      libraryService.createBookmarkAtRelativePathUuidTypeReceivedInvocations.last { $0.type == .skip }?.time,
+      10
+    )
+  }
+
+  /// This device played after the server last heard anything: the play starts where the book is
+  func testAUserPlayStaysWhereItIsWhenTheServersSpotIsOlder() async throws {
+    let progress = ProgressReadbackStub(answer: absProgress(at: 80, secondsAgo: 3_600))
+    sut = makeABSManager(progress: progress)
+    let book = lookedUpBook(currentTime: 10)
+    book.lastPlayDate = Date().addingTimeInterval(-60)
+
+    try await loadAndPlay(book)
+
+    XCTAssertEqual(progress.calls, 1)
+    XCTAssertFalse(player.seekTargets.contains(80))
+    XCTAssertEqual(sut.currentItem?.currentTime, 10)
+  }
+
+  /// The book loaded without a play (the last book at launch): it moves to the server's newer spot, and
+  /// nothing plays
+  func testALoadWithoutAPlayMovesToTheServersNewerSpotSilently() async throws {
+    let progress = ProgressReadbackStub(answer: absProgress(at: 80, secondsAgo: 60))
+    sut = makeABSManager(progress: progress)
+    let book = lookedUpBook(currentTime: 10)
+    book.lastPlayDate = Date().addingTimeInterval(-3_600)
+
+    let item = try await loadUntilInPlayer(book, intent: .idle)
+    item.become(.readyToPlay)
+    await waitUntil("the book moves") { self.sut.currentItem?.currentTime == 80 }
+    await settle()
+
+    XCTAssertEqual(progress.timeouts, [ExternalProgressReadback.pausedTimeout])
+    XCTAssertEqual(player.seekTargets.last, 80)
+    XCTAssertTrue(player.playCalls.isEmpty)
+  }
+
+  /// Coming back to the app while the book plays: the server isn't even asked, and the book isn't moved
+  func testTheForegroundCheckLeavesAPlayingBookAlone() async throws {
+    let progress = ProgressReadbackStub()
+    sut = makeABSManager(progress: progress)
+    try await loadAndPlay(lookedUpBook(currentTime: 10))
+    XCTAssertEqual(progress.calls, 1, "the play asked")
+
+    progress.answer = absProgress(at: 80, secondsAgo: 0)
+    sut.checkMediaServerProgress()
+    await settle()
+
+    XCTAssertEqual(progress.calls, 1)
+    XCTAssertFalse(player.seekTargets.contains(80))
+  }
+
+  /// Coming back to the app with the book paused: it moves to the server's newer spot
+  func testTheForegroundCheckMovesAPausedBook() async throws {
+    let progress = ProgressReadbackStub()
+    sut = makeABSManager(progress: progress)
+    try await loadAndPlay(lookedUpBook(currentTime: 10))
+    sut.pause()
+    await waitUntil("the player pauses") { !self.sut.isPlaying }
+
+    progress.answer = absProgress(at: 80, secondsAgo: -60)
+    sut.checkMediaServerProgress()
+    await waitUntil("the book moves") { self.sut.currentItem?.currentTime == 80 }
+
+    XCTAssertEqual(player.playCalls.count, 1, "it doesn't play")
+  }
+
+  /// The cloud and the server both have a newer play: the newer of the two wins
+  func testTheNewerOfTheCloudsAndTheServersPlaysWins() async throws {
+    let cloudPlayedAt = Date().addingTimeInterval(-600).timeIntervalSince1970
+    let cloud = try SyncResponseFixtures.makeSyncableItem(
+      SyncResponseFixtures.itemJSON(
+        relativePath: "looked-up.mp3",
+        currentTime: 50,
+        lastPlayDateTimestamp: cloudPlayedAt,
+        uuid: "LEGACY_UUID"
+      )
+    )
+
+    let serverNewer = ProgressReadbackStub(answer: absProgress(at: 80, secondsAgo: 60))
+    sut = makeABSManager(progress: serverNewer, syncService: activeSync(answering: cloud))
+    try await loadAndPlay(lookedUpBook(currentTime: 10))
+    XCTAssertEqual(sut.currentItem?.currentTime, 80, "the server's play is newer")
+
+    sut.stop()
+    let serverOlder = ProgressReadbackStub(answer: absProgress(at: 80, secondsAgo: 3_600))
+    sut = makeABSManager(progress: serverOlder, syncService: activeSync(answering: cloud))
+    try await loadAndPlay(lookedUpBook(currentTime: 10))
+    XCTAssertEqual(sut.currentItem?.currentTime, 50, "the cloud's play is newer")
+  }
+
   // MARK: - Books
 
   private func chapter(
@@ -1237,7 +1364,7 @@ final class PlayerManagerCharacterizationTests: XCTestCase {
   }
 
   /// An AudiobookShelf book: its server is asked for the file when it loads, and nothing is on disk
-  private func lookedUpBook() -> PlayableItem {
+  private func lookedUpBook(currentTime: TimeInterval = 0) -> PlayableItem {
     book(
       "looked-up.mp3",
       chapters: [
@@ -1257,7 +1384,8 @@ final class PlayerManagerCharacterizationTests: XCTestCase {
             member: .item
           )
         )
-      ]
+      ],
+      currentTime: currentTime
     )
   }
 

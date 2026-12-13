@@ -74,6 +74,14 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
   private var retryBudget = RetryBudget()
   /// Asks an AudiobookShelf server for an item's files when one of its chapters loads.
   private let streamLookup: ExternalStreamLooking
+  /// Asks an AudiobookShelf server where the current item was last listened to (fork: `FORK.md`)
+  private let progressReader: ExternalProgressReading
+  /// The check of a paused book against its server, in flight (`checkMediaServerProgress`)
+  private var mediaServerProgressTask: Task<Void, Never>?
+  /// Fork: when this device last moved the current book, which its server's progress has to be newer than.
+  /// Not the book's `lastPlayDate`: every time update stamps that, including one that leaves the position
+  /// where it was (a paused player reporting the spot a load restored), which would hide a newer spot
+  private var localProgressDate: Date?
   /// How the server item the current item streams from answered, asked once per item: a
   /// volume's books share one lookup, and after a failed one go straight to the cloud copy
   /// instead of waiting out the timeout at every file. Dropped on a forced refresh (a file
@@ -104,7 +112,8 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
     widgetReloadService: WidgetReloadServiceProtocol,
     hasStreamingEnabled: @escaping () -> Bool,
     presentFailure: @escaping (PlaybackFailure) -> Void,
-    streamLookup: ExternalStreamLooking = AudiobookShelfStreamLookup()
+    streamLookup: ExternalStreamLooking = AudiobookShelfStreamLookup(),
+    progressReader: ExternalProgressReading = AudiobookShelfProgressReader()
   ) {
     self.init(
       libraryService: libraryService,
@@ -116,6 +125,7 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
       hasStreamingEnabled: hasStreamingEnabled,
       presentFailure: presentFailure,
       streamLookup: streamLookup,
+      progressReader: progressReader,
       engine: nil
     )
   }
@@ -131,6 +141,7 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
     hasStreamingEnabled: @escaping () -> Bool,
     presentFailure: @escaping (PlaybackFailure) -> Void,
     streamLookup: ExternalStreamLooking = AudiobookShelfStreamLookup(),
+    progressReader: ExternalProgressReading = AudiobookShelfProgressReader(),
     engine: PlaybackEngine?
   ) {
     self.libraryService = libraryService
@@ -143,6 +154,7 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
     self.hasStreamingEnabled = hasStreamingEnabled
     self.presentFailure = presentFailure
     self.streamLookup = streamLookup
+    self.progressReader = progressReader
     self.engine = engine ?? AVPlayerEngine()
     super.init()
 
@@ -458,6 +470,7 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
   private func load(_ item: PlayableItem, intent: PlayIntent, forceRefreshURL: Bool) {
     /// Cancel in case there's an ongoing play task
     playTask?.cancel()
+    mediaServerProgressTask?.cancel()
     clockState = .unknown
 
     // Recover in case of failure
@@ -472,6 +485,7 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
     }
 
     self.currentItem = item
+    localProgressDate = item.lastPlayDate
 
     bindPlayableChapterSubscription(to: item, dropInitialReplay: false)
 
@@ -727,6 +741,10 @@ public final class PlayerManager: NSObject, PlayerManagerProtocol, ObservableObj
       /// check moved into this file, to a newer play, doesn't ask the server again
       if case .wantsToPlay(let origin, let movedToNewerPlay) = playIntent {
         play(origin: origin, movedToNewerPlay: movedToNewerPlay)
+      } else {
+        /// Loaded without a play (the last book at launch, a book opened paused): show the newer spot its
+        /// AudiobookShelf server has, so the next play starts there (fork)
+        checkMediaServerProgress()
       }
       // Clean up flag
       playIntent = .idle
@@ -1411,7 +1429,16 @@ extension PlayerManager {
     /// replaces it
     let asks = (origin == .user || origin == .autoplay) && !movedToNewerPlay
 
-    guard asks, let newer = await playTimeCheck(for: currentItem) else { return true }
+    guard asks else { return true }
+
+    /// Fork: a book streamed from AudiobookShelf asks its server too, at the same time and with the same
+    /// limit, and the newer of the two plays wins
+    let relativePath = currentItem.relativePath
+    async let serverPlay = self.mediaServerPlay(of: relativePath, timeout: ExternalProgressReadback.playTimeout)
+    let cloudPlay = await playTimeCheck(for: currentItem).map(NewerPlay.init(cloud:))
+    let fromServer = await serverPlay
+
+    guard let newer = NewerPlay.newest(cloudPlay, fromServer) else { return true }
 
     moveToNewerPlay(newer, of: currentItem.uuid)
 
@@ -1440,13 +1467,103 @@ extension PlayerManager {
   /// starts, and keep that device's play time, so smart rewind counts from when it stopped. Like a seek, it
   /// leaves the skip bookmark at the spot it leaves (decided 2026-12-02), so this device's own spot can be found
   /// again
-  private func moveToNewerPlay(_ server: SyncableItem, of uuid: String) {
+  private func moveToNewerPlay(_ newer: NewerPlay, of uuid: String) {
     guard let currentItem, currentItem.uuid == uuid else { return }
 
-    jumpTo(server.currentTime)
+    jumpTo(newer.time)
 
-    if let playedAt = server.lastPlayDateTimestamp {
-      currentItem.lastPlayDate = Date(timeIntervalSince1970: playedAt)
+    if let playedAt = newer.playedAt {
+      currentItem.lastPlayDate = playedAt
+      localProgressDate = playedAt
+    }
+  }
+
+  /// Where a play check moves the book, and when it was played there: the cloud's copy of the book
+  /// (`playTimeCheck`) or its AudiobookShelf server's progress (`mediaServerPlay`, fork)
+  struct NewerPlay: Equatable {
+    let time: TimeInterval
+    let playedAt: Date?
+
+    init(time: TimeInterval, playedAt: Date?) {
+      self.time = time
+      self.playedAt = playedAt
+    }
+
+    init(cloud server: SyncableItem) {
+      self.init(
+        time: server.currentTime,
+        playedAt: server.lastPlayDateTimestamp.map { Date(timeIntervalSince1970: $0) }
+      )
+    }
+
+    /// The later of two answers; one without a play date loses to one with
+    static func newest(_ first: NewerPlay?, _ second: NewerPlay?) -> NewerPlay? {
+      guard let first, let second else { return first ?? second }
+
+      return (second.playedAt ?? .distantPast) > (first.playedAt ?? .distantPast) ? second : first
+    }
+  }
+
+  /// Fork: where the AudiobookShelf server the book at `relativePath` streams from says it was last listened
+  /// to, when that's a newer play than this device's, somewhere else in the book, and nothing is playing.
+  /// The book's chapters carry the server, already matched to a saved connection by its host
+  /// (`ExternalStreamResolver`): nil for a book from no server, one whose server isn't saved here (and on the
+  /// watch, which saves none), and for Jellyfin
+  private func mediaServerPlay(of relativePath: String, timeout: TimeInterval) async -> NewerPlay? {
+    guard
+      let item = currentItem, item.relativePath == relativePath,
+      let chapter = item.chapters.first(where: { $0.streamLookup != nil }),
+      let lookup = chapter.streamLookup,
+      let progress = await progressReader.progress(
+        ofItem: lookup.itemId,
+        on: lookup.serverURL,
+        headers: chapter.externalHeaders,
+        timeout: timeout
+      )
+    else { return nil }
+
+    /// Read again: the book may have changed, moved or started playing while the server answered
+    guard
+      let current = currentItem, current.relativePath == relativePath,
+      let time = ExternalProgressReadback.position(
+        from: progress,
+        localTime: current.currentTime,
+        localLastPlayDate: localProgressDate,
+        duration: current.duration,
+        isPlaying: engine.status != .paused
+      )
+    else { return nil }
+
+    return NewerPlay(time: time, playedAt: progress.lastUpdate)
+  }
+
+  /// Fork: moves a paused book streamed from AudiobookShelf to where its server last heard it was, when
+  /// that's a newer play from elsewhere (another app, or an e-reader's spot a sync service wrote there), so
+  /// the player shows that spot and the next play starts from it. Runs once the book's file is ready without
+  /// a play asked for, and as the app comes back to the foreground. Never while audio plays or a play is
+  /// pending: an answer arriving after a play started is dropped, as the play asks for itself
+  public func checkMediaServerProgress() {
+    guard
+      let currentItem,
+      playIntent == .idle,
+      engine.status == .paused,
+      case .ready = itemLoad,
+      currentItem.chapters.contains(where: { $0.streamLookup != nil })
+    else { return }
+
+    let relativePath = currentItem.relativePath
+    let uuid = currentItem.uuid
+    mediaServerProgressTask?.cancel()
+    mediaServerProgressTask = Task { [weak self] in
+      guard
+        let newer = await self?.mediaServerPlay(of: relativePath, timeout: ExternalProgressReadback.pausedTimeout),
+        let self,
+        !Task.isCancelled,
+        self.playIntent == .idle,
+        self.engine.status == .paused
+      else { return }
+
+      self.moveToNewerPlay(newer, of: uuid)
     }
   }
 
@@ -1533,6 +1650,8 @@ extension PlayerManager {
   ///   doesn't ask the server again
   private func play(origin: PlayOrigin, movedToNewerPlay: Bool) {
     playTask?.cancel()
+    /// The play asks the server itself
+    mediaServerProgressTask?.cancel()
     playTask = Task {
       /// Ignore play commands if there's no item loaded,
       /// and only continue if the item is loaded and ready
@@ -1740,6 +1859,7 @@ extension PlayerManager {
 
     engine.pause()
     playTask?.cancel()
+    mediaServerProgressTask?.cancel()
 
     userActivityManager.stopPlaybackActivity()
     interruptionSubscription = nil
@@ -1912,7 +2032,12 @@ extension PlayerManager {
   /// Update the current item playback time, and checks for difference in progress percentage
   func updatePlaybackTime(item: PlayableItem, time: Float64) {
     let previousPercentage = Int(item.percentCompleted)
+    /// Fork: only a position that changed is this device moving the book (`localProgressDate`)
+    let moves = item === currentItem && abs(item.currentTime - time) > 0.25
     self.playbackService.updatePlaybackTime(item: item, time: time)
+    if moves {
+      localProgressDate = item.lastPlayDate ?? Date()
+    }
     let newPercentage = Int(item.percentCompleted)
 
     if previousPercentage != newPercentage {

@@ -313,7 +313,8 @@ class PlayerManagerTests: XCTestCase {
       widgetReloadService: WidgetReloadService(),
       hasStreamingEnabled: { true },
       presentFailure: presentFailure,
-      streamLookup: lookup
+      streamLookup: lookup,
+      progressReader: ProgressReadbackStub()
     )
   }
 
