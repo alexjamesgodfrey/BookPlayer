@@ -68,7 +68,7 @@ public struct AudiobookShelfProgressReader: ExternalProgressReading, BPLogger {
 
     let response: (Data, HTTPURLResponse)
     do {
-      guard let answer = try await AudiobookShelfStreamLookup.withTimeout(timeout, operation: { [httpClient] in
+      guard let answer = try await AudiobookShelfStreamLookup.withTimeout(timeout, operation: { [httpClient, request] in
         try await httpClient.data(for: request)
       }) else {
         Self.logger.warning("Timed out reading the progress of \(itemId)")
