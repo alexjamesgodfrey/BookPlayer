@@ -24,3 +24,5 @@ BP_API_SCHEME = http
 BP_API_DOMAIN = replace.me
 BP_API_PORT =
 BP_HARDCOVER_CLIENT_ID =
+// Fork (FORK.md): stream from your own media servers without a BookPlayer account (see Debug.template.xcconfig)
+BP_FORK_STREAMING_WITHOUT_ACCOUNT = YES

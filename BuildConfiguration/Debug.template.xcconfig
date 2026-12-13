@@ -26,5 +26,6 @@ BP_API_PORT =
 BP_HARDCOVER_CLIENT_ID =
 BP_GOOGLE_CLIENT_ID =
 // Fork (FORK.md): YES lets a build of your own stream from (and sync progress with) your own
-// media servers without a BookPlayer account or subscription, which such a build can't sign in to
-BP_FORK_STREAMING_WITHOUT_ACCOUNT = NO
+// media servers without a BookPlayer account or subscription, which such a build can't sign in to.
+// On by default in this fork; set NO to require the account as upstream does
+BP_FORK_STREAMING_WITHOUT_ACCOUNT = YES

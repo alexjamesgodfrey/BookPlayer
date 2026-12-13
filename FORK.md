@@ -41,7 +41,7 @@ A move works like a seek: it leaves the usual "skip" bookmark at the spot it lef
 The new position is then pushed to ABS as normal. An answer that arrives after playback has started is
 ignored.
 
-## Opt-in: streaming without a BookPlayer account
+## On by default: streaming without a BookPlayer account
 
 A build signed with your own Apple team **can't sign in to the BookPlayer account or buy its
 subscription**. Sign in with Apple and Google tokens are issued for your bundle ID, which BookPlayer's
@@ -50,10 +50,12 @@ servers only for signed-in, paying accounts (`AccountService.hasStreamingEnabled
 import is a plain download with **no link to the server**, so neither upstream's progress push nor this
 fork's read-back ever runs.
 
-So the fork adds a build setting, **`BP_FORK_STREAMING_WITHOUT_ACCOUNT`**. It is off by default
-(`NO` in `Debug.template.xcconfig`, and missing elsewhere, which also means off). With `YES`, your build
-streams from your own media servers without the account. It affects nothing else: BookPlayer cloud sync
-and uploads are still checked by BookPlayer's server. Leave it `NO` if you sign in some other way.
+So the fork adds a build setting, **`BP_FORK_STREAMING_WITHOUT_ACCOUNT`**, and turns it **on by default**
+for Debug and Release: `YES` in `Debug.template.xcconfig` and `Release.xcconfig`, and as a project-level
+default in `project.pbxproj`, so a `Debug.xcconfig` copied from an older template that lacks the key is
+still on. With `YES`, your build streams from your own media servers without the account. It affects
+nothing else: BookPlayer cloud sync and uploads are still checked by BookPlayer's server. Set it to `NO`
+in your `Debug.xcconfig` / `Release.xcconfig` to require the account as upstream does.
 
 ## Files changed
 
@@ -66,7 +68,8 @@ and uploads are still checked by BookPlayer's server. Leave it `NO` if you sign 
 - `Shared/Integrations/MediaServerStreams.swift`: `AudiobookShelfStreamLookup.withTimeout` is now
   internal instead of private, so the reader can reuse it.
 - `Shared/Services/Account/AccountService.swift`, `BookPlayer/Info.plist`,
-  `BuildConfiguration/Debug.template.xcconfig`: the opt-in flag above.
+  `BuildConfiguration/Debug.template.xcconfig`, `BuildConfiguration/Release.xcconfig`, and the
+  project-level build settings in `project.pbxproj`: the flag above, on by default.
 - `BookPlayer.xcodeproj/project.pbxproj`: the two new files. `MediaServerProgress.swift` is in both
   `BookPlayerKit` and `BookPlayerWatchKit`; the watch saves no media-server connections, so the check is a
   no-op there.
@@ -109,7 +112,7 @@ BP_SENTRY_DSN = replace.me                      // leave: no crash reporting to 
 BP_REVENUECAT_KEY = replace.me                  // leave: purchases won't work, nothing else needs it
 BP_API_SCHEME = http
 BP_API_DOMAIN = replace.me                      // leave: BookPlayer cloud account/sync is unavailable
-BP_FORK_STREAMING_WITHOUT_ACCOUNT = YES         // needed for ABS streaming, push and read-back
+BP_FORK_STREAMING_WITHOUT_ACCOUNT = YES         // keep (the default): needed for ABS streaming, push and read-back
 ```
 
 `BP_BUNDLE_IDENTIFIER` sets every identifier the build registers:
