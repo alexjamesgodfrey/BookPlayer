@@ -133,7 +133,7 @@ re-signed when copied and need no App ID. Ignore the test bundles unless you run
 The other keys (`BP_HARDCOVER_CLIENT_ID`, `BP_GOOGLE_CLIENT_ID`) can stay empty. Hardcover and Google
 sign-in then fail, but the app still launches. With the RevenueCat and Sentry placeholders, the SDKs start
 with invalid credentials and their requests fail. To be safe, also turn crash reports off in the app's
-Settings (no build of this fork has been run on a device yet).
+Settings (no build of this fork has been run on a device yet; it has run in the iOS Simulator, see "Verified").
 
 ### 3. Signing in Xcode
 
@@ -157,6 +157,16 @@ Then check the capabilities Xcode shows on each:
   from `BookPlayer-NoCarPlay.entitlements`).
 - **Siri** and **Sign in with Apple** (app, and Sign in with Apple on the watch): fine on a paid team.
   You can't use Sign in with Apple here anyway, so remove it if it gets in the way.
+
+From the command line instead of the checkboxes (Xcode must be signed in to your Apple ID under
+**Settings → Accounts**, and that session must be current; an expired one fails with "The login details
+for account … were rejected" and Xcode falls back to the wildcard profile, which has none of these
+capabilities):
+
+```sh
+xcodebuild -scheme BookPlayer -configuration Debug -destination "generic/platform=iOS" \
+  -allowProvisioningUpdates CODE_SIGN_STYLE=Automatic build
+```
 
 No Apple Watch? You can leave the watch targets signed (step 3 covers them). Or drop them: `BookPlayer`
 target → **Build Phases** → **Embed Watch Content** → remove `BookPlayerWatch.app`, and remove it from
@@ -182,10 +192,35 @@ over. In the new app: **Library → Media Servers → Audiobookshelf**, add your
 import books with **Stream**. Streamed books are linked, so they push progress and now read it back.
 Books you downloaded before linking are plain files without a server link, and don't sync.
 
+## Verified (2026-12-13, Xcode 27.2, iOS 27.2 Simulator)
+
+- `build-for-testing` (scheme `BookPlayer`, Debug, iPhone 17 simulator) succeeds, and the `Unit Tests` plan
+  (`-only-testing:BookPlayerTests`) passes: 1268 tests, 0 failures, none skipped, including
+  `MediaServerProgressTests` (17) and the read-back cases in `PlayerManagerCharacterizationTests`.
+- A Debug build for `generic/platform=iOS` (app, extensions, watch app) compiles and links with
+  `CODE_SIGNING_ALLOWED=NO`. A signed device build hasn't been run yet.
+- End to end in the simulator, against a real Audiobookshelf 2.39.0 server: sign in under Media Servers,
+  import with **Stream**, then with the server's position changed through `PATCH /api/me/progress/<id>`:
+  - pressing play on a never-played book started at the server's spot instead of 0:00
+  - a paused book moved to a newer server spot when the app came back to the foreground
+  - on a cold launch, the last book loaded paused at the newer server spot
+  - pressing play on a book with local history moved to the newer server spot
+  - an older server spot (`lastUpdate` an hour back) didn't move the book; neither did a newer one while
+    audio was playing
+  - BookPlayer's own pushes reached the server (`currentTime` matched the player after pause and seek)
+
+**Audiobookshelf stores BookPlayer's `lastUpdate` shifted by the server's UTC offset** when its process
+doesn't run in UTC (here `TZ=America/Los_Angeles`: 8 hours early). ABS writes a client-supplied
+`lastUpdate` with a raw SQL `UPDATE` that serializes the date in local time, while its normal saves use
+UTC (`server/models/MediaProgress.js`, `applyProgressUpdate`). Upstream BookPlayer sends `lastUpdate`
+with every push. The read-back isn't affected: an entry that reads older is treated as this device's own.
+But anything that compares ABS's `lastUpdate` across devices, such as a sync service deciding whether the
+e-reader or the audiobook is newer, sees BookPlayer's listening as hours older than it was. Run ABS with
+`TZ=UTC` (or `Etc/UTC`) to avoid it.
+
 ## CI
 
-**This branch has not been compiled yet.** It was written on a Linux host with no Mac, and no CI run was
-possible:
+GitHub's CI hasn't run on the fork:
 
 - GitHub turns off every inherited workflow on a new fork until its owner clicks **"I understand my
   workflows, go ahead and enable them"** on the fork's Actions tab. No REST API does this: the fork's
@@ -210,6 +245,14 @@ gh run watch                                                        # or: gh wor
 ```
 
 Or build in Xcode on a Mac: **Product → Test** (⌘U) with the `BookPlayer` scheme runs the same unit tests.
+From the command line (as verified above):
+
+```sh
+cp BuildConfiguration/Debug.template.xcconfig BuildConfiguration/Debug.xcconfig
+xcodebuild -scheme BookPlayer -configuration Debug -destination "platform=iOS Simulator,name=iPhone 17" build-for-testing
+xcodebuild -scheme BookPlayer -configuration Debug -testPlan "Unit Tests" -only-testing:BookPlayerTests \
+  -destination "platform=iOS Simulator,name=iPhone 17" test-without-building
+```
 
 ## Keeping up with upstream
 
