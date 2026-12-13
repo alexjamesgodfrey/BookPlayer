@@ -1,0 +1,64 @@
+# Fork CI (alexjamesgodfrey/BookPlayer): upstream's ci.yml, run on this fork's branches and on demand.
+# It lives outside .github/workflows/ because the token that pushed it had no `workflow` scope. To use it:
+#   git mv ci/build-and-test.yml .github/workflows/fork-build-and-test.yml && git commit && git push
+# (pushing a workflow file needs a token with the `workflow` scope: `gh auth refresh -s workflow`).
+name: Fork CI
+
+on:
+  push:
+    branches: [ abs-progress-readback ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    # https://github.com/actions/runner-images/tree/main/images/macos
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release script tests
+        run: python3 -I -B -m unittest discover -s ci_scripts
+
+      - name: Select Xcode 27.1
+        run: |
+          ls -1 /Applications | grep -E '^Xcode_27' || true
+          sudo xcode-select -s "/Applications/Xcode_27.1.app"
+          xcodebuild -version
+          xcrun simctl list runtimes
+
+      - name: Create Debug.xcconfig
+        run: cp ./BuildConfiguration/Debug.template.xcconfig ./BuildConfiguration/Debug.xcconfig
+
+      - name: Resolve SPM dependencies
+        run: xcodebuild -resolvePackageDependencies
+
+      - name: Reset Simulator
+        run: |
+          set -x
+          export DEVELOPER_DIR="/Applications/Xcode_27.1.app"
+          xcrun simctl shutdown all || true
+          xcrun simctl erase all || true
+          launchctl kickstart -k gui/$UID/com.apple.CoreSimulator.CoreSimulatorService || true
+          xcrun simctl list devices || true
+
+      - name: Build for testing
+        run: |
+          xcodebuild \
+            -scheme BookPlayer \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,name=iPhone 17" \
+            build-for-testing
+
+      - name: Run unit tests
+        timeout-minutes: 12
+        env:
+          NSUnbufferedIO: "YES"
+        run: |
+          xcodebuild \
+            -scheme BookPlayer \
+            -configuration Debug \
+            -testPlan "Unit Tests" \
+            -only-testing:BookPlayerTests \
+            -destination "platform=iOS Simulator,name=iPhone 17" \
+            -destination-timeout 120 \
+            test-without-building
