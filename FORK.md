@@ -181,19 +181,32 @@ Books you downloaded before linking are plain files without a server link, and d
 
 ## CI
 
-There is no Mac here, so the code is checked on GitHub Actions macOS runners (`xcode-27`, Xcode 27.1),
-the same as upstream. The `gh` token that pushed this branch had no `workflow` scope, so a new file
-couldn't be pushed into `.github/workflows/`. To run CI on this branch from GitHub:
+**This branch has not been compiled yet.** It was written on a Linux host with no Mac, and no CI run was
+possible:
+
+- GitHub turns off every inherited workflow on a new fork until its owner clicks **"I understand my
+  workflows, go ahead and enable them"** on the fork's Actions tab. No REST API does this: the fork's
+  workflow list is empty and `PUT /actions/workflows/ci.yml/enable` returns 404.
+- Even once enabled, upstream's `ci.yml` runs only on pushes to `main`/`develop` and on pull requests
+  into `develop`. It has no manual trigger.
+- The `gh` token that pushed this branch has no `workflow` scope, so it couldn't push a workflow that
+  runs on this branch.
+
+`ci/build-and-test.yml` is upstream's CI (runner `xcode-27`, Xcode 27.1, build-for-testing then the
+`Unit Tests` plan on an iPhone 17 simulator), set to run on pushes to this branch and on demand. To use
+it:
+
+1. Open https://github.com/alexjamesgodfrey/BookPlayer/actions and enable workflows.
+2. Then:
 
 ```sh
 gh auth refresh -s workflow
 git mv ci/build-and-test.yml .github/workflows/fork-build-and-test.yml
-git commit -m "ci: run the fork's build and tests" && git push
-gh workflow run "Fork CI" --ref abs-progress-readback   # or just push to the branch
+git commit -m "ci: run the fork's build and tests" && git push   # the push starts a run
+gh run watch                                                        # or: gh workflow run "Fork CI" --ref abs-progress-readback
 ```
 
-Upstream's own `.github/workflows/ci.yml` runs only on pushes to `main`/`develop` and on pull requests
-into `develop`.
+Or build in Xcode on a Mac: **Product → Test** (⌘U) with the `BookPlayer` scheme runs the same unit tests.
 
 ## Keeping up with upstream
 

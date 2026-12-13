@@ -1432,13 +1432,16 @@ extension PlayerManager {
     guard asks else { return true }
 
     /// Fork: a book streamed from AudiobookShelf asks its server too, at the same time and with the same
-    /// limit, and the newer of the two plays wins
+    /// limit, and the newer of the two plays wins. The server's answer is weighed once both are in, against
+    /// the book as it is then (a skip meanwhile is this device's newer move), and dropped if the play was
+    /// cancelled meanwhile
     let relativePath = currentItem.relativePath
-    async let serverPlay = self.mediaServerPlay(of: relativePath, timeout: ExternalProgressReadback.playTimeout)
+    async let serverProgress = self.mediaServerProgress(of: relativePath, timeout: ExternalProgressReadback.playTimeout)
     let cloudPlay = await playTimeCheck(for: currentItem).map(NewerPlay.init(cloud:))
-    let fromServer = await serverPlay
+    let progress = await serverProgress
+    let serverPlay = Task.isCancelled ? nil : progress.flatMap { self.mediaServerPlay(from: $0, of: relativePath) }
 
-    guard let newer = NewerPlay.newest(cloudPlay, fromServer) else { return true }
+    guard let newer = NewerPlay.newest(cloudPlay, serverPlay) else { return true }
 
     moveToNewerPlay(newer, of: currentItem.uuid)
 
@@ -1505,24 +1508,27 @@ extension PlayerManager {
   }
 
   /// Fork: where the AudiobookShelf server the book at `relativePath` streams from says it was last listened
-  /// to, when that's a newer play than this device's, somewhere else in the book, and nothing is playing.
-  /// The book's chapters carry the server, already matched to a saved connection by its host
+  /// to. The book's chapters carry the server, already matched to a saved connection by its host
   /// (`ExternalStreamResolver`): nil for a book from no server, one whose server isn't saved here (and on the
   /// watch, which saves none), and for Jellyfin
-  private func mediaServerPlay(of relativePath: String, timeout: TimeInterval) async -> NewerPlay? {
+  private func mediaServerProgress(of relativePath: String, timeout: TimeInterval) async -> ExternalProgress? {
     guard
       let item = currentItem, item.relativePath == relativePath,
       let chapter = item.chapters.first(where: { $0.streamLookup != nil }),
-      let lookup = chapter.streamLookup,
-      let progress = await progressReader.progress(
-        ofItem: lookup.itemId,
-        on: lookup.serverURL,
-        headers: chapter.externalHeaders,
-        timeout: timeout
-      )
+      let lookup = chapter.streamLookup
     else { return nil }
 
-    /// Read again: the book may have changed, moved or started playing while the server answered
+    return await progressReader.progress(
+      ofItem: lookup.itemId,
+      on: lookup.serverURL,
+      headers: chapter.externalHeaders,
+      timeout: timeout
+    )
+  }
+
+  /// Fork: where the server's `progress` moves the book at `relativePath`, weighed against the book as it is
+  /// now: only to a newer play than this device's last move, somewhere else in the book, with nothing playing
+  private func mediaServerPlay(from progress: ExternalProgress, of relativePath: String) -> NewerPlay? {
     guard
       let current = currentItem, current.relativePath == relativePath,
       let time = ExternalProgressReadback.position(
@@ -1541,7 +1547,8 @@ extension PlayerManager {
   /// that's a newer play from elsewhere (another app, or an e-reader's spot a sync service wrote there), so
   /// the player shows that spot and the next play starts from it. Runs once the book's file is ready without
   /// a play asked for, and as the app comes back to the foreground. Never while audio plays or a play is
-  /// pending: an answer arriving after a play started is dropped, as the play asks for itself
+  /// pending: an answer arriving after a play started is dropped, as the play asks for itself. The seek's
+  /// landing stamps the book played now, so Smart Rewind then counts from the move
   public func checkMediaServerProgress() {
     guard
       let currentItem,
@@ -1556,11 +1563,12 @@ extension PlayerManager {
     mediaServerProgressTask?.cancel()
     mediaServerProgressTask = Task { [weak self] in
       guard
-        let newer = await self?.mediaServerPlay(of: relativePath, timeout: ExternalProgressReadback.pausedTimeout),
+        let progress = await self?.mediaServerProgress(of: relativePath, timeout: ExternalProgressReadback.pausedTimeout),
         let self,
         !Task.isCancelled,
         self.playIntent == .idle,
-        self.engine.status == .paused
+        self.engine.status == .paused,
+        let newer = self.mediaServerPlay(from: progress, of: relativePath)
       else { return }
 
       self.moveToNewerPlay(newer, of: uuid)
